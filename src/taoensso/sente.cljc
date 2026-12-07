@@ -682,6 +682,46 @@
           ;; undefined):
           nil)
 
+        broadcast-fn ; server>users push, pack ev only once per
+        (fn [user-ids ev & [_opts]]
+          (let [_ (assert-event ev)
+                _ (assert (not= [:chsk/close] ev)
+                          "`broadcast-fn` doesn't support `[:chsk/close]`, use `send-fn` per uid instead!")
+                uid-filter
+                (if (= :all user-ids)
+                  nil
+                  (into #{}
+                        (map #(if (= :sente/all-users-without-uid %) :sente/nil-uid %))
+                        (truss/have [:or set? sequential?] user-ids)))
+                conns @conns_
+                _  (trove/log! {:level :trace , :id :sente.server/broadcast
+                                :data {:uids (if uid-filter uid-filter :all), :ev ev}})]
+            (doseq [conn-type [:ws :ajax]
+                    :let [connected (keys (get conns conn-type))
+                          uids (if uid-filter (filterv uid-filter connected) (vec connected))]
+                    :when (seq uids)]
+              (let [queued-sends
+                    (mapv
+                     (fn [uid]
+                       ((push-pack-orderer-for [conn-type uid])
+                        (fn [?packed]
+                          (when-some [packed ?packed]
+                            (send-buffered-server-evs>clients! conn-type conns_ uid packed 1)))))
+                     uids)
+                    deliver-all!
+                    (fn [?packed]
+                      (doseq [send! queued-sends]
+                        (truss/try* (send! ?packed)
+                                    (catch :all t
+                                      (trove/log! {:level :error, :id :sente.server/broadcast-send-failure,
+                                                   :error t, :data {:conn-type conn-type}})))))]
+                ;; Pack once
+                (on-packed nil packer (= :ws conn-type) [ev] nil
+                           (fn [_error] (deliver-all! nil))
+                           (fn [packed] (deliver-all! packed)))))
+            ;; Server-side send is async so nothing useful to return
+            nil))
+
         bad-csrf?
         (fn [ring-req]
           (if (nil? csrf-token-fn)
@@ -722,11 +762,13 @@
         ev-msg-const
         {:ch-recv        ch-recv
          :send-fn        send-fn
+         :broadcast-fn   broadcast-fn
          :connected-uids connected-uids_
          :send-buffers   send-buffers_}]
 
     {:ch-recv         ch-recv
      :send-fn         send-fn
+     :broadcast-fn    broadcast-fn
      :connected-uids_ connected-uids_
      :connected-uids  connected-uids_ ; For back compatibility
      :private         {:conns_        conns_
